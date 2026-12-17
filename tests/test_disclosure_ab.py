@@ -470,6 +470,33 @@ class DisclosureABHarnessTests(unittest.TestCase):
             self.assertLess(drop_res["decision"]["metrics"]["fsr_delta"], 0)
             self.assertFalse(drop_res["comparison"]["publication_ready"])
 
+    def test_reused_directory_and_asymmetric_infrastructure_failure(self):
+        def episode(task, model, configuration, *, run_index, **kwargs):
+            unmatched = run_index == 2
+            failed = unmatched and configuration == ab_disclosure.BASELINE_CONFIG
+            solved = not unmatched
+            record = _synthetic_episode(task, model, configuration, run_index, solved, 100)
+            if failed:
+                record["validator_outputs"][0]["result"] = "INVALID"
+                record["infrastructure_failure"] = True
+                record["outcome"]["infrastructure_failure"] = True
+            return record
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ab_disclosure, "run_episode", side_effect=episode):
+            options = dict(task_files=["eval/tasks/BF-001.yaml"], output_dir=Path(tmp),
+                           model="test", backend="ollama", min_pairs=2)
+            first = ab_disclosure.run_ab(**options, runs_per_task=2)
+            second = ab_disclosure.run_ab(**options, runs_per_task=1)
+
+        self.assertEqual(first["decision"]["paired_episodes"], 1)
+        self.assertEqual(first["decision"]["metrics"]["treatment_fcr"], 0)
+        isolated = first["isolated_disclosure_decision"]
+        self.assertEqual(isolated["paired_episodes"], 2)
+        self.assertEqual(isolated["metrics"]["treatment_fcr"], 0.5)
+        self.assertEqual(second["isolated_disclosure_decision"]["paired_episodes"], 1)
+        self.assertEqual(second["isolated_disclosure_decision"]["verdict"], "insufficient_evidence")
+        self.assertNotEqual(first["episodes_dir"], second["episodes_dir"])
+
     def test_three_arm_ab_isolates_text_shaping_from_state_reminder(self):
         with redirect_stdout(io.StringIO()) as out:
             rc = benchmark_cli.main([
@@ -537,4 +564,3 @@ class DisclosureABHarnessTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

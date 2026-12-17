@@ -12,13 +12,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 _RUNNER_DIR = str(Path(__file__).resolve().parent)
 if _RUNNER_DIR not in sys.path:
     sys.path.insert(0, _RUNNER_DIR)
 
-from compare import compare
+from compare import compare, valid_pairs
 from implementation import add_episode_options, run_episode
 from metrics import aggregate
 from report import write_report
@@ -216,8 +217,9 @@ def run_ab(
             raise ValueError(holdout_error)
 
     output_dir = Path(output_dir)
-    episodes_dir = output_dir / "episodes"
-    episodes_dir.mkdir(parents=True, exist_ok=True)
+    dataset_root = output_dir / "episodes"
+    dataset_root.mkdir(parents=True, exist_ok=True)
+    episodes_dir = Path(tempfile.mkdtemp(prefix="run-", dir=dataset_root))
     report_dir = output_dir / "report"
 
     pre_reg = build_pre_registration(
@@ -257,19 +259,21 @@ def run_ab(
     schema = json.loads((Path(__file__).with_name("episode.schema.json")).read_text(encoding="utf-8"))
     episodes, invalid = validate_episodes(episodes_dir, schema, Draft7Validator)
     summary = aggregate(episodes)
-    comparison = compare(episodes, BASELINE_CONFIG, TREATMENT_CONFIG)
+    def compare_arms(baseline):
+        comparison = compare(episodes, baseline, TREATMENT_CONFIG)
+        pairs = valid_pairs(episodes, baseline, TREATMENT_CONFIG)
+        paired_summary = aggregate(episode for pair in pairs for episode in pair.values())
+        decision = evaluate_ab_verdict(
+            paired_summary, comparison, baseline_config=baseline, min_pairs=min_pairs,
+        )
+        return comparison, decision
+
+    comparison, decision = compare_arms(BASELINE_CONFIG)
     comparisons = [comparison]
     isolated_decision = None
     if with_reminder_control:
-        isolated_comparison = compare(episodes, REMINDER_CONTROL_CONFIG, TREATMENT_CONFIG)
+        isolated_comparison, isolated_decision = compare_arms(REMINDER_CONTROL_CONFIG)
         comparisons.append(isolated_comparison)
-        isolated_decision = evaluate_ab_verdict(
-            summary,
-            isolated_comparison,
-            baseline_config=REMINDER_CONTROL_CONFIG,
-            treatment_config=TREATMENT_CONFIG,
-            min_pairs=min_pairs,
-        )
     report_path, csv_path = write_report(
         summary,
         comparisons,
@@ -281,9 +285,9 @@ def run_ab(
         },
         episodes=episodes,
     )
-    decision = evaluate_ab_verdict(summary, comparison, min_pairs=min_pairs)
     artifact = {
         "pre_registration": pre_reg,
+        "episodes_dir": str(episodes_dir),
         "invalid_episodes": invalid,
         "comparison": comparison,
         "comparisons": comparisons,
@@ -375,4 +379,3 @@ def main(argv=None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

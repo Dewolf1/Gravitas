@@ -228,3 +228,18 @@ experiment, or published comparison is established. Current runners remain
 plumbing-only and publication-ineligible. See
 [the project review](project-review-2026-11-03.md) and
 [the production-readiness board](production-readiness.md).
+
+### Progressive-disclosure A/B harness (#81)
+
+For Issue #81, `gravitas bench run` accepts opt-in `--disclosure`,
+`--disclosure-lines`, `--input-budget`, `--prompt-style {legacy,reminder}`,
+`--fixture-profile long-context`, and a no-cost local `--backend ollama`
+option; disclosure episodes also support a scoped `patch` action paired with
+continuation-token chunk reads, while the default path remains unchanged.
+`gravitas bench ab-disclosure --plan-only` prints the pre-registered 3-arm A/B
+protocol (`baseline-full`, `control-reminder`, `treatment-disclosure` by
+default, or 2 arms with `--without-reminder-control`) without model calls, and
+live execution refuses paid `--backend gemini` runs unless `--allow-paid-api` is
+explicitly passed. This provides A/B harness plumbing and deterministic
+keep/drop evaluation rules (`FSR`, `tokens/solve`, `FCR`, clustered
+`task_randomization`); no live weak-backend model comparison has been executed.

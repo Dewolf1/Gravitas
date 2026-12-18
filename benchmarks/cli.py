@@ -65,7 +65,7 @@ def cmd_build_corpus(args):
 
 def cmd_run(args):
     """Run one implementation episode (needs GEMINI_API_KEY or Keychain entry)."""
-    from implementation import check_holdout, run_episode
+    from implementation import check_holdout, episode_kwargs_from_args, run_episode
     from run import load_manifest, load_task, result_path
     task = load_task(args.task_file)
     holdout_error = check_holdout(task["task_id"], load_manifest(), args.include_holdout)
@@ -78,7 +78,9 @@ def cmd_run(args):
             task, args.model, args.configuration, args.max_steps, candidates=args.tournament_candidates
         )
     else:
-        episode = run_episode(task, args.model, args.configuration, args.max_steps)
+        episode = run_episode(
+            task, args.model, args.configuration, args.max_steps, **episode_kwargs_from_args(args)
+        )
     output = result_path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(episode, indent=2) + "\n")
@@ -136,7 +138,38 @@ def cmd_report(args):
     return 0
 
 
+def cmd_ab_disclosure(args: argparse.Namespace) -> int:
+    """Delegate to the Issue #81 progressive-disclosure A/B runner."""
+    ab_module = _load_runner_module("ab_disclosure")
+    argv = []
+    for path in args.task_file:
+        argv.extend(["--task-file", path])
+    argv.extend([
+        "--model", args.model,
+        "--backend", args.backend,
+        "--runs-per-task", str(args.runs_per_task),
+        "--max-steps", str(args.max_steps),
+        "--disclosure-lines", str(args.disclosure_lines),
+        "--input-budget", str(args.input_budget),
+        "--fixture-profile", args.fixture_profile,
+        "--min-pairs", str(args.min_pairs),
+        "--output-dir", args.output_dir,
+    ])
+    if args.base_url:
+        argv.extend(["--base-url", args.base_url])
+    if args.include_holdout:
+        argv.append("--include-holdout")
+    argv.append("--with-reminder-control" if args.with_reminder_control else "--without-reminder-control")
+    if args.allow_paid_api:
+        argv.append("--allow-paid-api")
+    if args.plan_only:
+        argv.append("--plan-only")
+    return ab_module.main(argv)
+
+
 def main(argv=None):
+    from implementation import add_episode_options
+
     parser = argparse.ArgumentParser(description="GravitasBench reproducibility CLI")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("doctor")
@@ -149,8 +182,39 @@ def main(argv=None):
     run.add_argument("--max-steps", type=int, default=12)
     run.add_argument("--tournament-candidates", type=int, choices=range(1, 6), default=1,
                      help="opt-in bounded patch tournament candidate count (2..5; default 1 disables tournament)")
+    add_episode_options(run)
     run.add_argument("--include-holdout", action="store_true")
     run.add_argument("--output", required=True)
+    ab = sub.add_parser("ab-disclosure", help="Run or plan matched progressive-disclosure A/B pairs (#81)")
+    ab.add_argument("--task-file", action="append", default=[])
+    ab.add_argument("--model", default="qwen2.5-coder:3b")
+    ab.add_argument("--runs-per-task", type=int, default=1)
+    ab.add_argument("--max-steps", type=int, default=12)
+    add_episode_options(
+        ab,
+        include_disclosure_flag=False,
+        default_backend="ollama",
+        default_fixture_profile="long-context",
+    )
+    ab.add_argument("--min-pairs", type=int, default=5)
+    control_group = ab.add_mutually_exclusive_group()
+    control_group.add_argument(
+        "--with-reminder-control",
+        dest="with_reminder_control",
+        action="store_true",
+        help="Include unconfounded control-reminder arm (default)",
+    )
+    control_group.add_argument(
+        "--without-reminder-control",
+        dest="with_reminder_control",
+        action="store_false",
+        help="Omit control-reminder arm and run only 2 arms",
+    )
+    ab.set_defaults(with_reminder_control=True)
+    ab.add_argument("--include-holdout", action="store_true")
+    ab.add_argument("--allow-paid-api", action="store_true")
+    ab.add_argument("--plan-only", action="store_true")
+    ab.add_argument("--output-dir", default="benchmarks/results/ab-disclosure")
     report = sub.add_parser("report")
     report.add_argument("--episodes", required=True)
     report.add_argument("--out", required=True)
@@ -168,6 +232,8 @@ def main(argv=None):
         return cmd_run(args)
     if args.command == "report":
         return cmd_report(args)
+    if args.command == "ab-disclosure":
+        return cmd_ab_disclosure(args)
     parser.print_help()
     return 1
 

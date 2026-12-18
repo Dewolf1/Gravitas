@@ -14,6 +14,7 @@ import sys
 import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 
@@ -41,11 +42,11 @@ def api_key():
     raise GeminiRequestError("Gemini API key is unavailable; set GEMINI_API_KEY or add the local Keychain entry")
 
 
-def generate_content(model, prompt, key, timeout):
+def generate_content(model, prompt, key, timeout, max_output_tokens=512):
     """Call Gemini's generateContent API and retain only response telemetry."""
     body = json.dumps({
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
-        "generationConfig": {"temperature": 0, "maxOutputTokens": 512},
+        "generationConfig": {"temperature": 0, "maxOutputTokens": max_output_tokens},
     }).encode()
     request = Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -71,6 +72,81 @@ def generate_content(model, prompt, key, timeout):
         "cache_read": usage.get("cachedContentTokenCount"),
     }
     return text.strip(), {name: value for name, value in tokens.items() if isinstance(value, int) and value >= 0}
+
+
+def ollama_base_url(base_url=None):
+    """Resolve and validate a local/self-hosted Ollama HTTP endpoint."""
+    raw = (base_url or os.environ.get("OLLAMA_HOST") or "http://127.0.0.1:11434").strip()
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlsplit(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise GeminiRequestError(f"invalid Ollama base URL: {raw!r}")
+    return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
+
+
+def generate_ollama(model, prompt, timeout=60, base_url=None, max_output_tokens=512):
+    """Call a local no-cost Ollama /api/generate endpoint and return (text, token_usage)."""
+    endpoint = f"{ollama_base_url(base_url)}/api/generate"
+    body = json.dumps({
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0, "num_predict": max_output_tokens},
+    }).encode("utf-8")
+    request = Request(
+        endpoint,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as error:
+        raise GeminiRequestError(f"Ollama API returned HTTP {error.code}") from error
+    except (URLError, TimeoutError, OSError) as error:
+        raise GeminiRequestError(f"Ollama API request failed: {error}") from error
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise GeminiRequestError("Ollama API returned malformed JSON") from error
+
+    if not isinstance(payload, dict) or not isinstance(payload.get("response"), str):
+        raise GeminiRequestError("Ollama API response did not contain generated text")
+    prompt_tokens = payload.get("prompt_eval_count")
+    output_tokens = payload.get("eval_count")
+    tokens = {}
+    if isinstance(prompt_tokens, int) and not isinstance(prompt_tokens, bool) and prompt_tokens >= 0:
+        tokens["input"] = prompt_tokens
+    if isinstance(output_tokens, int) and not isinstance(output_tokens, bool) and output_tokens >= 0:
+        tokens["output"] = output_tokens
+    if "input" in tokens or "output" in tokens:
+        tokens["total"] = tokens.get("input", 0) + tokens.get("output", 0)
+    return payload["response"].strip(), tokens
+
+
+def ollama_model_revision(model, timeout=5, base_url=None):
+    """Query Ollama /api/show for an explicit model digest/revision when available."""
+    endpoint = f"{ollama_base_url(base_url)}/api/show"
+    body = json.dumps({"model": model}).encode("utf-8")
+    request = Request(
+        endpoint,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    digest = payload.get("digest")
+    details = payload.get("details") if isinstance(payload.get("details"), dict) else {}
+    param_size = details.get("parameter_size")
+    quant = details.get("quantization_level")
+    parts = [part for part in (param_size, quant, digest[:12] if isinstance(digest, str) and digest else None) if part]
+    return "-".join(parts) if parts else None
 
 
 def plan_prompt(task):
